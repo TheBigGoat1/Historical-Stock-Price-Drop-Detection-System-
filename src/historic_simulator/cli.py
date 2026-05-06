@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import datetime as dt
 import logging
+from pathlib import Path
 from typing import Optional
 
 import typer
@@ -11,13 +12,56 @@ from sqlalchemy import inspect, text
 from historic_simulator.config import get_settings
 from historic_simulator.db.bootstrap import ensure_database
 from historic_simulator.db.engine import create_engine_from_settings
-from historic_simulator.db.schema import init_db
+from historic_simulator.db.schema import bootstrap_after_migrations, init_db
 from historic_simulator.detect import DetectionConfig
 from historic_simulator.pipeline.scan import ScanConfig, run_scan
 from historic_simulator.providers import FmpClient, PolygonClient
 from historic_simulator.universe import resolve_universe_tickers
 
 app = typer.Typer(add_completion=False, no_args_is_help=True)
+
+
+def _project_root() -> Path:
+    return Path(__file__).resolve().parents[2]
+
+
+def _print_missing_database_hint(exc: BaseException) -> None:
+    s = str(exc).lower()
+    if "database" in s and "does not exist" in s:
+        print(
+            "[yellow]Hint:[/yellow] The database from DATABASE_URL is missing. "
+            "Create it with: [bold]python -m historic_simulator.cli create-database[/bold]"
+        )
+
+
+def _print_postgres_disk_full_hint(exc: BaseException) -> None:
+    """Postgres writes to its *data directory* — often C: — not the Python project folder."""
+    s = str(exc).lower()
+    if (
+        "diskfull" in s
+        or "could not extend" in s
+        or ("no space left" in s and "device" in s)
+    ):
+        print(
+            "[yellow]PostgreSQL disk hint:[/yellow] This failure is from the [bold]Postgres server[/bold] "
+            "(its data directory, usually under [bold]C:[/bold] on Windows). "
+            "Free space on [bold]that[/bold] drive — or reinstall/move Postgres data to [bold]D:[/bold]. "
+            "Putting the repo on [bold]D:[/bold] does not redirect Postgres files. "
+            "In psql: [bold]SHOW data_directory;[/bold] — check free space: [bold]Get-PSDrive C,D[/bold]"
+        )
+
+
+def _alembic_upgrade(revision: str = "head") -> None:
+    """Load Alembic lazily so other CLI commands work when Alembic is not installed."""
+    try:
+        from alembic import command
+        from alembic.config import Config
+    except ImportError as e:
+        raise RuntimeError(
+            "Alembic is required for migrations. Install dependencies: pip install alembic"
+        ) from e
+    cfg = Config(str(_project_root() / "alembic.ini"))
+    command.upgrade(cfg, revision)
 
 
 @app.command("create-database")
@@ -28,6 +72,7 @@ def create_database_cmd() -> None:
         created, name = ensure_database(settings.database_url)
     except Exception as e:
         print(f"[red]Failed:[/red] {e}")
+        _print_postgres_disk_full_hint(e)
         raise typer.Exit(code=1) from e
     if created:
         print(f"[green]Created database[/green] `{name}`")
@@ -36,11 +81,40 @@ def create_database_cmd() -> None:
     print("Next: python -m historic_simulator.cli init-db")
 
 
+@app.command("migrate")
+def migrate_cmd(revision: str = typer.Argument("head", help="Alembic target revision")) -> None:
+    """Apply Alembic migrations only (no data seed)."""
+    try:
+        _alembic_upgrade(revision)
+    except Exception as e:
+        print(f"[red]Migration failed:[/red] {e}")
+        _print_missing_database_hint(e)
+        _print_postgres_disk_full_hint(e)
+        raise typer.Exit(code=1) from e
+    print("[green]Migrations applied.[/green]")
+
+
 @app.command("init-db")
-def init_db_cmd() -> None:
+def init_db_cmd(
+    legacy_create_all: bool = typer.Option(
+        False,
+        "--legacy-create-all",
+        help="Use SQLAlchemy create_all + extension instead of Alembic (avoid for prod).",
+    ),
+) -> None:
     settings = get_settings()
     engine = create_engine_from_settings(settings)
-    init_db(engine)
+    if legacy_create_all:
+        init_db(engine)
+    else:
+        try:
+            _alembic_upgrade("head")
+        except Exception as e:
+            print(f"[red]Migration failed:[/red] {e}")
+            _print_missing_database_hint(e)
+            _print_postgres_disk_full_hint(e)
+            raise typer.Exit(code=1) from e
+        bootstrap_after_migrations(engine)
     print("[green]DB initialized.[/green]")
 
 
@@ -49,8 +123,14 @@ def verify_db_cmd() -> None:
     """Ping PostgreSQL and list application tables (quick functional check)."""
     settings = get_settings()
     engine = create_engine_from_settings(settings)
-    with engine.connect() as c:
-        c.execute(text("SELECT 1"))
+    try:
+        with engine.connect() as c:
+            c.execute(text("SELECT 1"))
+    except Exception as e:
+        print(f"[red]Verify failed:[/red] {e}")
+        _print_missing_database_hint(e)
+        _print_postgres_disk_full_hint(e)
+        raise typer.Exit(code=1) from e
     insp = inspect(engine)
     names = sorted(insp.get_table_names())
     print("[green]Database connection OK[/green].")

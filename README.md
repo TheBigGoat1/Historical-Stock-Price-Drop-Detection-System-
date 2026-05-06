@@ -52,11 +52,32 @@ cd "d:\Dev\Historic simulator"
 
 (PowerShell 5.1 note: chain commands with `;` rather than `&&`.)
 
-If pip fails with **`No space left on device`**, free space on the drive where pip installs packages (often **`C:`** for user installs) and clear caches:  
-`python -m pip cache purge`  
-Removing old files under **`%TEMP%`** also helps.
+### Your project is on **`D:`**, but Python still fills **`C:`**
 
-If Matplotlib reports **font cache / No space left on device**, set in `.env`: `MPLCONFIGDIR=.mplcache` (folder is gitignored) or free more disk on `C:`.
+Cloning or opening the repo on **`D:`** does **not** move every write there. Pip, installers, **`%TEMP%`**, **`%LOCALAPPDATA%`**, and Matplotlib’s font cache often still use **`C:`**. If **`C:`** is tight, you get **`[Errno 28] No space left on device`** even when **`D:`** has plenty of space.
+
+**Keep heavy caches next to the project (example: `D:\Dev\Historic simulator`):** create temp + pip dirs under the repo, point env vars **in the same PowerShell session** before `pip` / installs, activate the venv, then install:
+
+```powershell
+cd "D:\Dev\Historic simulator"
+$dir = Get-Location
+$env:TEMP = Join-Path $dir ".runtime-temp"
+$env:TMP  = $env:TEMP
+New-Item -ItemType Directory -Force $env:TEMP | Out-Null
+$env:PIP_CACHE_DIR = Join-Path $dir ".pip-cache"
+New-Item -ItemType Directory -Force $env:PIP_CACHE_DIR | Out-Null
+.\.venv\Scripts\Activate.ps1
+pip install -r requirements.txt
+pip install -e .
+```
+
+In **`.env`**, pin Matplotlib’s config to the project folder (already gitignored):
+
+`MPLCONFIGDIR=.mplcache`
+
+If pip still fails, free space or clear **`C:`** caches: `python -m pip cache purge` and clean **`%TEMP%`** — or rely on **`PIP_CACHE_DIR`** as above so new downloads avoid **`C:`**.
+
+**PostgreSQL is separate:** the server stores all databases in its **data directory** (on a default Windows install that is almost always on **`C:`**, e.g. under `Program Files\PostgreSQL\...\data`). If Postgres reports **`DiskFull`** / **`could not extend file`** during **`create-database`**, **`C:`** (or whatever drive holds `data_directory`) needs free space — **`D:\Dev\...`** tricks do not move Postgres files. In **`psql`** connected to any DB: `SHOW data_directory;` · PowerShell: `Get-PSDrive C,D` · Free enough GB for the DB you plan to build. Longer-term options: move Postgres data to **`D:`**, bind Docker’s data volume to a folder on **`D:`**, or point **`DATABASE_URL`** at a Postgres instance already living on a spacious drive.
 
 ### 2) Configure environment variables
 
@@ -86,11 +107,15 @@ python -m historic_simulator.cli create-database
 
 ### 4b) Initialize DB schema
 
+If **`init-db`** / **`migrate`** fails with **`database "historic_sim" does not exist`** (or your DB name from `DATABASE_URL`), run **step 4** first: **`create-database`**.
+
 ```powershell
 python -m historic_simulator.cli init-db
 ```
 
-Creates tables, enables `pg_trgm`, and seeds `data_sources` (Polygon + FMP) idempotently.
+Runs **Alembic** migrations (`alembic upgrade head` under the hood), then seeds **`data_sources`** (Polygon + FMP) idempotently. Tables and **`pg_trgm`** come from the migration chain. Revision scripts live under **`migrations/`** so the folder name does not shadow the **`alembic`** Python package.
+
+Apply migrations without seeding: `python -m historic_simulator.cli migrate`. Legacy `CREATE TABLE` path (no Alembic): `python -m historic_simulator.cli init-db --legacy-create-all`.
 
 ### 4c) Verify database connectivity
 

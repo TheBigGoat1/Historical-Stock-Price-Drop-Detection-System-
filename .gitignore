@@ -13,3 +13,5 @@ charts/
 *.log
 .DS_Store
 .mplcache/
+.pip-cache/
+.runtime-temp/
