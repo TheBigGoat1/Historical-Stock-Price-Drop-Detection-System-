@@ -1,0 +1,23 @@
+# Local PostgreSQL for development. Password matches default DATABASE_URL in .env.example.
+
+services:
+  db:
+    image: postgres:16-alpine
+    container_name: historic-sim-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: "2014"
+      POSTGRES_DB: historic_sim
+    ports:
+      - "5432:5432"
+    volumes:
+      - historic_sim_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d historic_sim"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+volumes:
+  historic_sim_pgdata:
